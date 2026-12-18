@@ -8,7 +8,7 @@ Grintter aggregates subdomains from third-party OSINT sources and Certificate Tr
 
 It targets the actual bottleneck at the start of a program: turning a six-figure candidate pile into a list of assets you are authorized to touch, without burning traffic or tripping WAFs and access logs.
 
-- **Author:** GabsSec ([NotCheshire](https://github.com/<owner>))
+- **Author:** NotCheshire ([NotCheshire](https://github.com/<owner>))
 - **Status:** v1.1.0 — passive collection plus local filtering. Nothing beyond that.
 - **Python:** 3.10+
 

@@ -226,6 +226,259 @@ Quick hits:
 - [ ] Per-run machine-readable report (JSON)
 - [ ] Scope wildcard matching mid-label and at the apex
 
+# Scope rule semantics
+
+This document describes the **exact** behavior of the Grintter filter. It is short on purpose: the matcher is four lines long and has three traps.
+
+## Accepted format
+
+One rule per line. Rules are normalized on read:
+
+1. `strip()` and `lower()`.
+2. Blank lines and lines starting with `#` are ignored; inline `#` comments are cut.
+3. Scheme, credentials, path and port are removed: `urlparse(...).hostname` for URLs, `split("/")` → `split("@")[-1]` → `split(":")[0]` otherwise.
+4. Trailing dots are stripped. `**.` is normalized to `*.`.
+
+```text
+# every line below becomes the rule "example.com"
+example.com
+Example.COM
+https://example.com
+https://example.com:8443/api/v1?x=1
+user@example.com:8443
+```
+
+Lines that fail domain validation after normalization are dropped silently.
+
+## Matching
+
+```python
+for rule in rules:
+    if rule.startswith("*."):
+        base = rule[2:]
+        if candidate == base or candidate.endswith(f".{base}"):
+            return True
+    elif candidate == rule:
+        return True
+return False
+```
+
+| Rule | Matches | **Does not match** |
+| :--- | :--- | :--- |
+| `example.com` | `example.com` | `a.example.com` |
+| `*.example.com` | `example.com`, `a.example.com`, `a.b.example.com` | `notexample.com` |
+
+Candidates are compared lowercased, without scheme, path or port.
+
+## Trap 1 — wildcards cover the apex
+
+`*.example.com` includes `example.com` itself. This is deliberate: a wildcard in a scope file always means "this host and everything beneath it", which is how programs write exclusions.
+
+```text
+# excludes staging.example.com and everything under it
+staging.example.com
+*.staging.example.com
+```
+
+The second line alone is already sufficient, but listing both keeps the file readable and survives a future change to the matching rules.
+
+## Trap 2 — wildcards only work as a prefix
+
+Only the leading `*.` is interpreted. Rules like `dev-*.example.com` or `api.*.example.com` do not start with `*.`, fall through to exact comparison, and never match anything.
+
+```text
+# never matches
+dev-*.example.com
+
+# does match
+*.example.com
+```
+
+## Trap 3 — out-of-scope always wins
+
+```python
+if matches_rule(candidate, in_scope_rules):
+    if not matches_rule(candidate, out_of_scope_rules):
+        valid_targets.add(candidate)
+```
+
+An explicit in-scope rule for `api.example.com` is overridden if the out-of-scope list matches the same host. You cannot punch a hole in an exclusion by adding the host to the in-scope file.
+
+## What this filter is not
+
+- Not scope validation for the program. It does not parse platform syntax (HackerOne, Bugcrowd, Intigriti), has no concept of third-party assets, and knows nothing about test-type restrictions.
+- Not proof that a host exists or responds.
+- It is a textual safety net over candidates. The program's scope page remains the source of truth.
+
+## Checklist before trusting a list
+
+- [ ] The in-scope file lists both the apex and the wildcard where intended.
+- [ ] No rule uses a wildcard mid-label.
+- [ ] Every exclusion covers the host and its subtree.
+- [ ] A sample of `4_FINAL_IN_SCOPE_TARGETS.txt` was reviewed against the program page.
+- [ ] Raw files (`subfinder.txt`, `gau.txt`, …) were not used downstream without passing the filter.
+
+# Architecture and file contract
+
+Reference for stage contracts, error behavior, and design limits.
+
+## Pipeline
+
+| # | Function | Input | Output | Failure handling |
+| :- | :--- | :--- | :--- | :--- |
+| 1 | `run_tool(["subfinder", ...])` | root domain | `subfinder.txt` | recorded in `failures` |
+| 2 | `run_tool(["amass", "enum", "-passive", ...])` | root domain | `amass.txt` | recorded in `failures` |
+| 3 | `fetch_crtsh()` | root domain | `crtsh.txt` | 2 attempts, then recorded |
+| 4 | `run_tool(["gau", "--subs", ...])` | root domain | `gau.txt` | recorded in `failures` |
+| 5 | `run_tool(["alterx", "-silent"])` | `1_` on stdin | `2_offline_permutations.txt` | recorded in `failures` |
+| 6 | `consolidate_passive_sources()` | `1..4` raw | `1_passive_base_subdomains.txt` | regex extraction, skips missing files |
+| 7 | `generate_and_enforce_scope()` | `1_` + `2_` | `3_`, `4_` | scope filter, no fallback |
+
+`failures` is printed once at the end. A failed stage never aborts the run.
+
+## Invariants
+
+- **No shell.** `subprocess.run` receives an argument list, `shell=False`.
+- **No string interpolation into commands.** The domain is validated by `sanitize_domain()` before reaching argv, and the scope filter runs afterwards regardless.
+- **Explicit paths.** Every stage receives its output path; nothing relies on CWD.
+- **Output to disk, not memory.** Only the consolidated set is held in memory, deduplicated, before being written.
+- **Stderr is preserved.** One log per tool in `_logs/`; the last 8 lines are echoed on failure.
+
+## Exit paths
+
+| Condition | Behavior |
+| :--- | :--- |
+| Dependency missing | `sys.exit(1)` before any network call |
+| Invalid domain / IP | `sys.exit(1)` in `sanitize_domain()` |
+| Missing scope file | `sys.exit(1)` in `load_scope_rules()` |
+| Zero valid in-scope rules | `sys.exit(1)` before stage 1 |
+| Tool timeout | stage marked failed, pipeline continues |
+| Tool non-zero exit | stage marked failed, stderr tail echoed |
+| `crt.sh` failure | after 2 attempts, empty file, stage marked failed |
+| `Ctrl+C` | exit 130 |
+| Empty final list | warning, exit 0 |
+
+## Timeouts
+
+`--timeout` defaults to 1800 s and applies to every subprocess stage. `crt.sh` uses a fixed 25 s HTTP timeout because the endpoint degrades long before that.
+
+## Amass version gate
+
+`amass_major_version()` parses `amass -version` and warns at v5 or above. v5 regressions around `-passive` and `-o` produce empty output rather than errors, so the warning is the only signal available. The script does not pin or install versions.
+
+## Scope engine
+
+`normalize_rule()` and `matches_rule()` are the security-relevant surface. Semantics and traps are specified in [SCOPE_RULES.md](SCOPE_RULES.md). Any change there must update that document.
+
+## Deliberate omissions
+
+- No `asyncio`: the stages are sequential and the tools already parallelize internally.
+- No config file: flags and two text files cover the surface.
+- No database or cache: each run is independent.
+- No `shell=True` convenience wrappers.
+
+# Troubleshooting
+
+## `Missing required dependencies: ...`
+
+A binary is not on `PATH`. Run the check from the README, then export `~/go/bin`:
+
+```bash
+export PATH="$PATH:$HOME/go/bin"
+```
+
+If the tool is genuinely absent, install it. `alterx` can be dropped entirely with `--no-permutations`.
+
+## `amass.txt` is empty
+
+Almost always OWASP Amass v5. Its regressions with `-passive` and output handling make the stage return nothing while exiting successfully.
+
+```bash
+amass -version
+go install -v github.com/owasp-amass/amass/v4/...@v4.2.0
+```
+
+Grintter prints a warning at startup when it detects v5. If you see the warning, this is the cause.
+
+## `crtsh.txt` is empty
+
+`crt.sh` rate-limits and returns 5xx/504 frequently. Two attempts are made, then the stage is logged as failed and the pipeline continues. Wait a few minutes and re-run; the rest of the dataset is unaffected.
+
+## `[!] Invalid domain format` / `is an IP address`
+
+The root input must be a multi-label domain. `localhost`, `intranet`, and bare IPs are rejected because every source here is DNS-oriented.
+
+```text
+good: example.com, https://example.com/path, sub.example.com
+bad : 10.0.0.1, localhost, example
+```
+
+## `[!] Scope file not found`
+
+The in-scope path is wrong. With no file, the default is `<domain>` plus `*.<domain>`. Note that a missing out-of-scope file is also fatal — a typo there silently disables all exclusions otherwise.
+
+## `[!] No valid in-scope rules loaded`
+
+The file exists but every line was a comment, blank, or invalid. Check the format in [SCOPE_RULES.md](SCOPE_RULES.md).
+
+## Final list is much shorter than expected
+
+Check, in order:
+
+1. The out-of-scope file is not over-broad. A single `*.example.com` exclusion erases everything.
+2. The in-scope file covers the hosts you want — wildcards need the `*.` prefix, and the apex is only included via the wildcard, not implicitly.
+3. The domain actually has subdomains in the raw files: `wc -l subfinder.txt amass.txt crtsh.txt gau.txt`.
+4. Nothing failed: the summary prints `Stage(s) failed` when a source was lost.
+
+## Final list is full of hosts that do not resolve
+
+Expected. There is no DNS validation; permutations are hypotheses. Pass `4_FINAL_IN_SCOPE_TARGETS.txt` through `dnsx` or `httpx` for confirmation.
+
+## `timed out after Ns`
+
+`amass` and `gau` are the usual culprits on large targets. Raise `--timeout` or split the target.
+
+## Interrupted run, stale files
+
+Re-run into the same directory: raw files are overwritten and `_logs/` is appended per tool. Nothing is merged from the previous run except the files themselves, which the pipeline re-reads. Delete the directory if you want a clean slate.
+
+# Changelog
+
+All notable changes to this project. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
+
+## [1.1.0]
+
+### Fixed
+
+- `matches_rule` — `*.domain` now matches the apex (`domain` itself). Previously an exclusion like `*.staging.example.com` left `staging.example.com` in scope.
+- `crt.sh` wildcard stripping used `lstrip("*.")` (character-set strip); now removes only the leading `*.` and dot.
+- Empty consolidated list wrote `"\n"` and passed the `st_size > 0` check, running `alterx` on a blank file. Now writes an empty string and checks item count.
+- `load_scope_rules` returned `[]` for a missing file, silently disabling exclusions. Missing out-of-scope files are now fatal.
+- `subfinder` and `amass` wrote via `-o` while `gau` used stdout redirection; all stages now redirect stdout to their raw file consistently.
+- `run_tool` ignored return codes and discarded stderr. Non-zero exits are now detected, logged to `_logs/<tool>.err`, and echoed.
+- No subprocess timeout; a hung tool blocked the pipeline. Added `--timeout` (default 1800 s).
+- `mkdir` without `parents=True`; `sanitize_domain` accepted `a..b`, edge hyphens, and credentials. Now validated per label, with an explicit IP rejection.
+- `PATH` built with a hardcoded `:`; now uses `os.pathsep`.
+- Console could crash on box/check glyphs under cp1252; stdio is reconfigured to UTF-8.
+
+### Added
+
+- `argparse` interface: `-d/--domain`, `-s/--scope`, `-x/--exclude`, `-w/--workdir`, `--timeout`, `--no-permutations`, `-y/--yes`, `--check`. Interactive flow is preserved when no flags are given.
+- Amass v5 detection with an advisory warning.
+- `crt.sh` retry and host validation on returned names.
+- Per-stage failure accounting in the final summary.
+- `SIGINT` handling, exit code 130.
+- Rule normalization: inline comments, `**.` → `*.`, deduplication.
+
+### Changed
+
+- Workspace directory is configurable; default remains `./<domain>`.
+- `stderr` is no longer discarded.
+
+## [1.0.0]
+
+Initial release: passive multi-tool orchestration, offline permutations, strict scope filtering.
+
 ## Legal
 
 Intended for educational use and authorized security assessments under bug bounty programs. v1.1.0 performs only passive OSINT collection and local processing. The author (GabsSec) accepts no liability for misuse. Confirm the program's rules and obtain explicit authorization before testing any target — and remember that "passive" does not mean "in scope": a subdomain collected from a third party can still be excluded by the program.

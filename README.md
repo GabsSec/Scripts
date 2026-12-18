@@ -9,7 +9,7 @@
 <h1 align="center">Scripts</h1>
 
 <p align="center">
-  <sub><s>NotCheshire</s> → <b>GabsSec</b></sub><br>
+  <sub><s>Cheshire</s> → <b>NotCheshire</b></sub><br>
   <sub>automation · small tools · things that should not exist</sub>
 </p>
 
@@ -56,5 +56,5 @@ Security tooling here is meant for authorized assessments and learning. Passive 
 MIT — see [LICENSE](./LICENSE).
 
 <div align="center">
-  <sub>built by <a href="https://github.com/GabsSec">GabsSec</a></sub>
+  <sub>built by <a href="https://github.com/NotCheshire">NotCheshire</a></sub>
 </div>
